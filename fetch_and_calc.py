@@ -85,14 +85,14 @@ def connect_google_sheet():
 
 
 def load_master_data(ss):
-    """從 Google Sheet 讀取 Summary 與所有成功 ETF 的成份股權重映射。"""
+    """使用批次讀取 (values_batch_get) 一次過讀取所有 ETF 分頁，避免觸發 Google 60次/分鐘 限流。"""
     summary_ws = ss.worksheet(SUMMARY_SHEET_NAME)
     summary_raw = summary_ws.get_all_values()
     if len(summary_raw) < 2:
         raise ValueError("Summary 工作表沒有任何數據。")
 
     etf_records = []
-    holdings_records = []
+    valid_etf_codes = []
 
     for row in summary_raw[1:]:
         row = row + [""] * max(0, 13 - len(row))
@@ -115,42 +115,54 @@ def load_master_data(ss):
             "api_source": api_source,
             "holdings_as_of": as_of_date,
         })
+        valid_etf_codes.append(etf_code)
 
-        sheet_name = sanitize_sheet_name(etf_code)
-        try:
-            ws = ss.worksheet(sheet_name)
-            h_rows = ws.get_all_values()
-        except gspread.WorksheetNotFound:
-            continue
+    # 取得試算表內實際存在的分頁名稱，避免 batch_get 因個別缺失分頁報錯
+    existing_titles = {ws.title for ws in ss.worksheets()}
+    target_pairs = []
+    for code in valid_etf_codes:
+        sname = sanitize_sheet_name(code)
+        if sname in existing_titles:
+            target_pairs.append((code, sname))
 
-        for hr in h_rows[1:]:
-            hr = hr + [""] * max(0, 9 - len(hr))
-            raw_code = hr[1].strip()
-            if not raw_code:
-                continue
-            exchange = hr[2].strip()
-            name = hr[3].strip() or None
-            h_sector = hr[4].strip() or None
-            h_industry = hr[5].strip() or None
-            country = hr[6].strip() or None
-            weight_str = hr[8].strip().replace("%", "")
-            try:
-                weight = float(weight_str) if weight_str != "" else np.nan
-            except ValueError:
-                weight = np.nan
+    ranges = [f"'{sname}'!A2:I" for _, sname in target_pairs]
+    holdings_records = []
 
-            ticker = format_eodhd_ticker(raw_code, exchange, country)
-            holdings_records.append({
-                "etf_code": etf_code,
-                "stock_ticker": ticker,
-                "raw_code": raw_code,
-                "exchange": exchange or None,
-                "name": name,
-                "stock_sector": h_sector,
-                "stock_industry": h_industry,
-                "country": country,
-                "weight_pct": weight,
-            })
+    if ranges:
+        # 一次過批次拉取所有 ETF 分頁（只計 1 次 API Read 請求！）
+        batch_res = ss.values_batch_get(ranges=ranges)
+        value_ranges = batch_res.get("valueRanges", [])
+
+        for (etf_code, _), vr in zip(target_pairs, value_ranges):
+            h_rows = vr.get("values", [])
+            for hr in h_rows:
+                hr = hr + [""] * max(0, 9 - len(hr))
+                raw_code = hr[1].strip()
+                if not raw_code:
+                    continue
+                exchange = hr[2].strip()
+                name = hr[3].strip() or None
+                h_sector = hr[4].strip() or None
+                h_industry = hr[5].strip() or None
+                country = hr[6].strip() or None
+                weight_str = hr[8].strip().replace("%", "")
+                try:
+                    weight = float(weight_str) if weight_str != "" else np.nan
+                except ValueError:
+                    weight = np.nan
+
+                ticker = format_eodhd_ticker(raw_code, exchange, country)
+                holdings_records.append({
+                    "etf_code": etf_code,
+                    "stock_ticker": ticker,
+                    "raw_code": raw_code,
+                    "exchange": exchange or None,
+                    "name": name,
+                    "stock_sector": h_sector,
+                    "stock_industry": h_industry,
+                    "country": country,
+                    "weight_pct": weight,
+                })
 
     etf_df = pd.DataFrame(etf_records)
     holdings_df = pd.DataFrame(holdings_records)
@@ -296,98 +308,7 @@ def main():
         raise ValueError("缺少 EODHD_API_TOKEN 環境變數。")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    print("1. 正在連接 Google Sheet 讀取 ETF 與成份股總庫...")
+    print("1. 正在連接 Google Sheet 批次讀取 ETF 與成份股總庫...")
     ss = connect_google_sheet()
     etf_df, holdings_df = load_master_data(ss)
-    print(f"   成功讀取 {len(etf_df)} 隻 ETF，共 {len(holdings_df)} 筆持倉明細。")
-
-    all_tickers = set(etf_df["eodhd_ticker"].dropna().tolist())
-    all_tickers.update(holdings_df["stock_ticker"].dropna().tolist())
-    all_tickers.add("SPY.US")
-    all_tickers = sorted([t for t in all_tickers if t])
-    print(f"2. 開始透過 EODHD API 抓取 {len(all_tickers)} 個不重複標的歷史行情...")
-
-    from_date = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-    metrics_map = {}
-
-    session = requests.Session()
-    completed = 0
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {
-            executor.submit(fetch_eod_history, t, from_date, session): t
-            for t in all_tickers
-        }
-        for future in as_completed(futures):
-            ticker, data = future.result()
-            metrics_map[ticker] = compute_metrics_from_ohlcv(data)
-            completed += 1
-            if completed % 200 == 0 or completed == len(all_tickers):
-                print(f"   進度：{completed}/{len(all_tickers)}")
-
-    metrics_df = pd.DataFrame.from_dict(metrics_map, orient="index").reset_index()
-    metrics_df = metrics_df.rename(columns={"index": "ticker"})
-
-    spy_row = metrics_map.get("SPY.US", {})
-    spy_ret_5d = spy_row.get("ret_5d_pct", np.nan)
-    spy_ret_20d = spy_row.get("ret_20d_pct", np.nan)
-
-    # 合併成份股行情與指標
-    holdings_merged = holdings_df.merge(
-        metrics_df, left_on="stock_ticker", right_on="ticker", how="left"
-    ).drop(columns=["ticker"])
-
-    # 計算每隻 ETF 的內部市場廣度（分母僅計有效數據；若為 0 則為 NaN）
-    breadth_records = []
-    for etf_code, grp in holdings_merged.groupby("etf_code"):
-        total_cnt = len(grp)
-        valid_50 = grp["dist_50ma_pct"].dropna()
-        valid_200 = grp["dist_200ma_pct"].dropna()
-
-        pct_above_50 = float((valid_50 > 0).mean() * 100.0) if len(valid_50) > 0 else np.nan
-        pct_above_200 = float((valid_200 > 0).mean() * 100.0) if len(valid_200) > 0 else np.nan
-
-        breadth_records.append({
-            "etf_code": etf_code,
-            "holdings_total": total_cnt,
-            "valid_50ma_cnt": len(valid_50),
-            "valid_200ma_cnt": len(valid_200),
-            "breadth_above_50ma_pct": pct_above_50,
-            "breadth_above_200ma_pct": pct_above_200,
-        })
-
-    breadth_df = pd.DataFrame(breadth_records)
-
-    # 合併 ETF 總覽表並計算 RS vs SPY
-    etf_summary = etf_df.merge(
-        metrics_df, left_on="eodhd_ticker", right_on="ticker", how="left"
-    ).drop(columns=["ticker"])
-
-    etf_summary = etf_summary.merge(breadth_df, on="etf_code", how="left")
-    etf_summary["rs_5d_vs_spy"] = (
-        etf_summary["ret_5d_pct"] - spy_ret_5d if pd.notna(spy_ret_5d) else np.nan
-    )
-    etf_summary["rs_20d_vs_spy"] = (
-        etf_summary["ret_20d_pct"] - spy_ret_20d if pd.notna(spy_ret_20d) else np.nan
-    )
-
-    etf_summary.to_parquet(os.path.join(OUTPUT_DIR, "etf_summary.parquet"), index=False)
-    holdings_merged.to_parquet(os.path.join(OUTPUT_DIR, "holdings_detail.parquet"), index=False)
-
-    meta = {
-        "updated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "etf_count": int(len(etf_summary)),
-        "holdings_rows": int(len(holdings_merged)),
-        "unique_tickers": int(len(all_tickers)),
-        "spy_last_date": spy_row.get("last_date"),
-        "spy_price": None if pd.isna(spy_row.get("price", np.nan)) else round(float(spy_row["price"]), 2),
-        "spy_ret_5d_pct": None if pd.isna(spy_ret_5d) else round(float(spy_ret_5d), 2),
-        "spy_ret_20d_pct": None if pd.isna(spy_ret_20d) else round(float(spy_ret_20d), 2),
-    }
-    with open(os.path.join(OUTPUT_DIR, "metadata.json"), "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
-
-    print("✅ 全部計算完成並已寫入 data/ 目錄！")
-
-
-if __name__ == "__main__":
-    main()
+    print(f"   成功讀取 {len(etf_df)} 隻 ETF，共 {len(holdings_df)} 筆持
