@@ -1,10 +1,10 @@
 {
-  "updated_utc": "2026-12-15 16:12:39 UTC",
+  "updated_utc": "2026-12-16 09:58:33 UTC",
   "etf_count": 56,
   "holdings_rows": 3400,
   "unique_tickers": 2484,
-  "spy_last_date": "2026-12-14",
-  "spy_price": 697.43,
-  "spy_ret_5d_pct": -3.29,
-  "spy_ret_20d_pct": -7.55
+  "spy_last_date": "2026-12-15",
+  "spy_price": 688.57,
+  "spy_ret_5d_pct": -4.94,
+  "spy_ret_20d_pct": -6.94
 }
